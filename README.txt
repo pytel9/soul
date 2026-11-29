@@ -1,0 +1,15 @@
+SIX SOULS – Fabric mod (Minecraft 1.21.11)
+
+PŘÍKAZY (potřeba být OP):
+  /soul give <hráč> <zelena|modra|zluta|ruzova|bila|cervena>
+  /soul remove <hráč>
+  /soul list
+
+KLÁVESY (jdou změnit v Nastavení > Ovládání > Šest duší):
+  R = schopnost 1 (všechny role)
+  G, H, J = schopnosti 2-4 (jen Červená)
+  Zaměřuje se pohledem na protivníka (do 30 bloků).
+
+INSTALACE:
+  Soubor six-souls-1.0.0.jar + Fabric API (pro 1.21.11) dej do složky mods
+  na serveru I všem hráčům.

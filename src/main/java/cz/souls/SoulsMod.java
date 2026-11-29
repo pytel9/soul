@@ -1,0 +1,384 @@
+package cz.souls;
+
+import com.google.gson.Gson;
+import com.google.gson.reflect.TypeToken;
+import com.mojang.brigadier.arguments.StringArgumentType;
+import net.fabricmc.api.ModInitializer;
+import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
+import net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry;
+import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
+import net.fabricmc.loader.api.FabricLoader;
+import net.minecraft.commands.CommandSourceStack;
+import net.minecraft.commands.Commands;
+import net.minecraft.commands.SharedSuggestionProvider;
+import net.minecraft.commands.arguments.EntityArgument;
+import net.minecraft.core.particles.ParticleTypes;
+import net.minecraft.network.chat.Component;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.permissions.Permissions;
+import net.minecraft.world.effect.MobEffectInstance;
+import net.minecraft.world.effect.MobEffects;
+import net.minecraft.world.entity.EntitySpawnReason;
+import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.LightningBolt;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.Vec3;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.io.IOException;
+import java.io.Reader;
+import java.io.Writer;
+import java.lang.reflect.Type;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.*;
+
+public class SoulsMod implements ModInitializer {
+    public static final String MOD_ID = "souls";
+    public static final Logger LOGGER = LoggerFactory.getLogger(MOD_ID);
+
+    // ===== Nastavení (klidně si hodnoty uprav) =====
+    private static final double TARGET_RANGE = 30.0;
+    private static final int DROWN_SECONDS = 25;       // modrá: jak dlouho dusí (20-30 s)
+    private static final int FREEZE_SECONDS = 5;       // růžová: zmrazení
+    private static final int FLASH_SECONDS = 5;        // bílá: bílá obrazovka
+    private static final int WITHER_SECONDS = 10;      // červená: wither
+    private static final int BURN_SECONDS = 8;         // červená: zapálení
+    private static final int RAGE_SECONDS = 4;         // červená: zvýšený damage
+    private static final float HEAL_AMOUNT = 8.0f;     // zelená: 8 = 4 srdíčka
+
+    private static final Map<UUID, Soul> roles = new HashMap<>();
+    private static final Map<UUID, long[]> cooldowns = new HashMap<>();
+    private static final Map<LivingEntity, Long> drowning = new HashMap<>();
+    private static final Map<LivingEntity, Frozen> frozen = new HashMap<>();
+    private static final List<Scheduled> tasks = new ArrayList<>();
+
+    private record Scheduled(long at, Runnable run) {}
+    private record Frozen(long end, Vec3 pos) {}
+
+    private static Path rolesFile() {
+        return FabricLoader.getInstance().getConfigDir().resolve("souls_roles.json");
+    }
+
+    @Override
+    public void onInitialize() {
+        PayloadTypeRegistry.playC2S().register(AbilityPayload.TYPE, AbilityPayload.CODEC);
+        PayloadTypeRegistry.playS2C().register(FlashPayload.TYPE, FlashPayload.CODEC);
+
+        ServerPlayNetworking.registerGlobalReceiver(AbilityPayload.TYPE,
+                (payload, context) -> useAbility(context.player(), payload.slot()));
+
+        loadRoles();
+        registerCommands();
+        ServerTickEvents.END_SERVER_TICK.register(SoulsMod::tick);
+        LOGGER.info("Six Souls načten.");
+    }
+
+    // ===================== Příkazy =====================
+
+    private static void registerCommands() {
+        CommandRegistrationCallback.EVENT.register((dispatcher, registryAccess, environment) ->
+                dispatcher.register(Commands.literal("soul")
+                        .requires(src -> src.permissions().hasPermission(Permissions.COMMANDS_GAMEMASTER))
+                        .then(Commands.literal("give")
+                                .then(Commands.argument("player", EntityArgument.player())
+                                        .then(Commands.argument("color", StringArgumentType.word())
+                                                .suggests((ctx, builder) -> SharedSuggestionProvider.suggest(
+                                                        Arrays.stream(Soul.values()).map(s -> s.id), builder))
+                                                .executes(ctx -> {
+                                                    ServerPlayer target = EntityArgument.getPlayer(ctx, "player");
+                                                    Soul soul = Soul.byId(StringArgumentType.getString(ctx, "color"));
+                                                    if (soul == null) {
+                                                        ctx.getSource().sendFailure(Component.literal(
+                                                                "Neznámá barva. Použij: zelena, modra, zluta, ruzova, bila, cervena"));
+                                                        return 0;
+                                                    }
+                                                    roles.put(target.getUUID(), soul);
+                                                    saveRoles();
+                                                    target.sendSystemMessage(Component.literal("Získal jsi duši: " + soul.title)
+                                                            .withStyle(soul.color));
+                                                    ctx.getSource().sendSuccess(() -> Component.literal(
+                                                            target.getName().getString() + " dostal duši: " + soul.title), true);
+                                                    return 1;
+                                                }))))
+                        .then(Commands.literal("remove")
+                                .then(Commands.argument("player", EntityArgument.player())
+                                        .executes(ctx -> {
+                                            ServerPlayer target = EntityArgument.getPlayer(ctx, "player");
+                                            roles.remove(target.getUUID());
+                                            saveRoles();
+                                            ctx.getSource().sendSuccess(() -> Component.literal(
+                                                    "Duše hráče " + target.getName().getString() + " byla odebrána."), true);
+                                            return 1;
+                                        })))
+                        .then(Commands.literal("list")
+                                .executes(ctx -> {
+                                    CommandSourceStack source = ctx.getSource();
+                                    MinecraftServer server = source.getServer();
+                                    StringBuilder sb = new StringBuilder("Přiřazené duše:");
+                                    for (Map.Entry<UUID, Soul> e : roles.entrySet()) {
+                                        ServerPlayer p = server.getPlayerList().getPlayer(e.getKey());
+                                        String name = p != null ? p.getName().getString() : e.getKey().toString();
+                                        sb.append("\n- ").append(name).append(": ").append(e.getValue().title);
+                                    }
+                                    source.sendSuccess(() -> Component.literal(sb.toString()), false);
+                                    return 1;
+                                }))));
+    }
+
+    // ===================== Schopnosti =====================
+
+    private static void msg(ServerPlayer p, String text) {
+        p.sendSystemMessage(Component.literal(text), true);
+    }
+
+    private static void useAbility(ServerPlayer p, int slot) {
+        Soul soul = roles.get(p.getUUID());
+        if (soul == null) {
+            msg(p, "Nemáš žádnou duši.");
+            return;
+        }
+        if (slot < 0 || slot >= soul.cooldownSeconds.length) return;
+
+        MinecraftServer server = p.level().getServer();
+        long now = server.getTickCount();
+        long[] cd = cooldowns.computeIfAbsent(p.getUUID(), k -> new long[4]);
+        if (now < cd[slot]) {
+            msg(p, "Schopnost se nabíjí: " + (int) Math.ceil((cd[slot] - now) / 20.0) + " s");
+            return;
+        }
+
+        boolean used = switch (soul) {
+            case GREEN -> heal(p);
+            case BLUE -> drown(p, now);
+            case YELLOW -> lightning(p, new Random().nextBoolean() ? 2 : 1, now);
+            case PINK -> freeze(p, now);
+            case WHITE -> flash(p, server);
+            case RED -> switch (slot) {
+                case 0 -> lightning(p, 3, now);
+                case 1 -> ignite(p);
+                case 2 -> wither(p);
+                case 3 -> rage(p);
+                default -> false;
+            };
+        };
+
+        if (used) cd[slot] = now + soul.cooldownSeconds[slot] * 20L;
+    }
+
+    /** Zaměřená entita (kam se hráč dívá). */
+    private static LivingEntity findTarget(ServerPlayer p) {
+        Vec3 eye = p.getEyePosition();
+        Vec3 look = p.getViewVector(1.0F).scale(TARGET_RANGE);
+        Vec3 end = eye.add(look);
+        AABB area = p.getBoundingBox().expandTowards(look).inflate(1.0);
+
+        LivingEntity best = null;
+        double bestDist = Double.MAX_VALUE;
+        for (LivingEntity e : p.level().getEntitiesOfClass(LivingEntity.class, area,
+                x -> x != p && x.isAlive() && !x.isSpectator())) {
+            Optional<Vec3> hit = e.getBoundingBox().inflate(0.3).clip(eye, end);
+            if (hit.isPresent()) {
+                double d = eye.distanceToSqr(hit.get());
+                if (d < bestDist) {
+                    bestDist = d;
+                    best = e;
+                }
+            }
+        }
+        return best;
+    }
+
+    private static LivingEntity requireTarget(ServerPlayer p) {
+        LivingEntity t = findTarget(p);
+        if (t == null) msg(p, "Nikoho nemíříš.");
+        return t;
+    }
+
+    // ZELENÁ – léčení
+    private static boolean heal(ServerPlayer p) {
+        ServerLevel w = (ServerLevel) p.level();
+        for (ServerPlayer o : w.getPlayers(pl -> pl.distanceToSqr(p) <= 100.0)) {
+            o.heal(HEAL_AMOUNT);
+            o.addEffect(new MobEffectInstance(MobEffects.REGENERATION, 100, 1));
+            w.sendParticles(ParticleTypes.HAPPY_VILLAGER, o.getX(), o.getY() + 1.0, o.getZ(), 15, 0.4, 0.6, 0.4, 0.0);
+        }
+        msg(p, "Zelená duše léčí všechny okolo tebe.");
+        return true;
+    }
+
+    // MODRÁ – dušení
+    private static boolean drown(ServerPlayer p, long now) {
+        LivingEntity t = requireTarget(p);
+        if (t == null) return false;
+        drowning.put(t, now + DROWN_SECONDS * 20L);
+        msg(p, "Protivník se dusí!");
+        return true;
+    }
+
+    // ŽLUTÁ / ČERVENÁ – blesky
+    private static boolean lightning(ServerPlayer p, int count, long now) {
+        LivingEntity t = requireTarget(p);
+        if (t == null) return false;
+        for (int i = 0; i < count; i++) {
+            tasks.add(new Scheduled(now + i * 8L, () -> {
+                if (t.isAlive() && t.level() instanceof ServerLevel w) strike(w, t.position(), p);
+            }));
+        }
+        return true;
+    }
+
+    private static void strike(ServerLevel w, Vec3 pos, ServerPlayer caster) {
+        LightningBolt bolt = EntityType.LIGHTNING_BOLT.create(w, EntitySpawnReason.TRIGGERED);
+        if (bolt == null) return;
+        bolt.setPos(pos.x, pos.y, pos.z);
+        bolt.setCause(caster);
+        w.addFreshEntity(bolt);
+    }
+
+    // RŮŽOVÁ – zmrazení
+    private static boolean freeze(ServerPlayer p, long now) {
+        LivingEntity t = requireTarget(p);
+        if (t == null) return false;
+        frozen.put(t, new Frozen(now + FREEZE_SECONDS * 20L, t.position()));
+        msg(p, "Protivník je zmrazen.");
+        return true;
+    }
+
+    // BÍLÁ – bílá obrazovka všem ostatním
+    private static boolean flash(ServerPlayer p, MinecraftServer server) {
+        for (ServerPlayer o : server.getPlayerList().getPlayers()) {
+            if (o == p) continue;
+            if (ServerPlayNetworking.canSend(o, FlashPayload.TYPE)) {
+                ServerPlayNetworking.send(o, new FlashPayload(FLASH_SECONDS * 20));
+            }
+        }
+        msg(p, "Bílá záře!");
+        return true;
+    }
+
+    // ČERVENÁ – zapálení
+    private static boolean ignite(ServerPlayer p) {
+        LivingEntity t = requireTarget(p);
+        if (t == null) return false;
+        t.igniteForSeconds((float) BURN_SECONDS);
+        return true;
+    }
+
+    // ČERVENÁ – wither
+    private static boolean wither(ServerPlayer p) {
+        LivingEntity t = requireTarget(p);
+        if (t == null) return false;
+        t.addEffect(new MobEffectInstance(MobEffects.WITHER, WITHER_SECONDS * 20, 1));
+        return true;
+    }
+
+    // ČERVENÁ – krátký výbuch síly
+    private static boolean rage(ServerPlayer p) {
+        p.addEffect(new MobEffectInstance(MobEffects.STRENGTH, RAGE_SECONDS * 20, 3));
+        msg(p, "Démonská zuřivost!");
+        return true;
+    }
+
+    // ===================== Tick =====================
+
+    private static void tick(MinecraftServer server) {
+        long now = server.getTickCount();
+
+        if (!tasks.isEmpty()) {
+            List<Scheduled> copy = new ArrayList<>(tasks);
+            tasks.clear();
+            for (Scheduled s : copy) {
+                if (now >= s.at()) s.run().run();
+                else tasks.add(s);
+            }
+        }
+
+        Iterator<Map.Entry<LivingEntity, Long>> di = drowning.entrySet().iterator();
+        while (di.hasNext()) {
+            Map.Entry<LivingEntity, Long> e = di.next();
+            LivingEntity t = e.getKey();
+            if (!t.isAlive() || t.isRemoved() || now >= e.getValue()) {
+                di.remove();
+                continue;
+            }
+            if (!(t.level() instanceof ServerLevel w)) continue;
+            t.setAirSupply(0);
+            if (now % 20 == 0) {
+                t.hurtServer(w, w.damageSources().drown(), 1.0f);
+                t.addEffect(new MobEffectInstance(MobEffects.SLOWNESS, 30, 0));
+            }
+            if (now % 4 == 0) {
+                w.sendParticles(ParticleTypes.BUBBLE, t.getX(), t.getY() + 1.2, t.getZ(), 6, 0.3, 0.5, 0.3, 0.02);
+            }
+        }
+
+        Iterator<Map.Entry<LivingEntity, Frozen>> fi = frozen.entrySet().iterator();
+        while (fi.hasNext()) {
+            Map.Entry<LivingEntity, Frozen> e = fi.next();
+            LivingEntity t = e.getKey();
+            Frozen f = e.getValue();
+            if (!t.isAlive() || t.isRemoved() || now >= f.end()) {
+                if (t.isAlive()) t.setTicksFrozen(0);
+                fi.remove();
+                continue;
+            }
+            t.setTicksFrozen(100);
+            t.setDeltaMovement(Vec3.ZERO);
+            t.addEffect(new MobEffectInstance(MobEffects.SLOWNESS, 5, 6, true, false, false));
+            if (t.position().distanceToSqr(f.pos()) > 0.0025) {
+                if (t instanceof ServerPlayer sp) {
+                    sp.connection.teleport(f.pos().x, f.pos().y, f.pos().z, sp.getYRot(), sp.getXRot());
+                } else {
+                    t.setPos(f.pos().x, f.pos().y, f.pos().z);
+                }
+            }
+        }
+
+        // Pasivka červené: trvale vyšší damage (Strength I)
+        if (now % 20 == 0) {
+            for (ServerPlayer p : server.getPlayerList().getPlayers()) {
+                if (roles.get(p.getUUID()) == Soul.RED) {
+                    MobEffectInstance cur = p.getEffect(MobEffects.STRENGTH);
+                    if (cur == null || cur.getAmplifier() < 1) {
+                        p.addEffect(new MobEffectInstance(MobEffects.STRENGTH, 60, 0, true, false, false));
+                    }
+                }
+            }
+        }
+    }
+
+    // ===================== Ukládání rolí =====================
+
+    private static void loadRoles() {
+        Path file = rolesFile();
+        if (!Files.exists(file)) return;
+        try (Reader r = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
+            Type type = new TypeToken<Map<String, String>>() {}.getType();
+            Map<String, String> raw = new Gson().fromJson(r, type);
+            if (raw == null) return;
+            for (Map.Entry<String, String> e : raw.entrySet()) {
+                Soul s = Soul.byId(e.getValue());
+                if (s != null) roles.put(UUID.fromString(e.getKey()), s);
+            }
+        } catch (IOException | RuntimeException ex) {
+            LOGGER.error("Nepodařilo se načíst souls_roles.json", ex);
+        }
+    }
+
+    private static void saveRoles() {
+        Map<String, String> raw = new LinkedHashMap<>();
+        for (Map.Entry<UUID, Soul> e : roles.entrySet()) raw.put(e.getKey().toString(), e.getValue().id);
+        try (Writer w = Files.newBufferedWriter(rolesFile(), StandardCharsets.UTF_8)) {
+            new Gson().toJson(raw, w);
+        } catch (IOException ex) {
+            LOGGER.error("Nepodařilo se uložit souls_roles.json", ex);
+        }
+    }
+}
