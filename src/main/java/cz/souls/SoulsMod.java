@@ -64,9 +64,7 @@ public class SoulsMod implements ModInitializer {
     private static final float RED_DAMAGE = 4.0f;      // červená: damage jednoho blesku (4 = 2 srdíčka, ignoruje armor)
     private static final float YELLOW_DAMAGE = 8.0f;   // žlutá: damage jednoho blesku (8 = 4 srdíčka, ignoruje armor)
     private static final String CRYSTAL_TAG = "souls_crystal";
-    private static final float INNER_SCALE = 1.6f;    // krystal: vnitřní ametyst
-    private static final float OUTER_SCALE = 2.2f;    // krystal: vnější skleněný obal
-    private static final String[] GLASS = {"lime", "blue", "yellow", "pink", "white", "red"};
+    private static final float CRYSTAL_SCALE = 3.0f;  // krystal: velikost (3 = přibližně 3 bloky vysoký)
     private static final int ORB_TICKS = 100;          // krystal: jak dlouho létají duše (100 = 5 s)
 
     private static final Map<UUID, Soul> roles = new HashMap<>();
@@ -425,17 +423,19 @@ public class SoulsMod implements ModInitializer {
 
     // ===================== Krystal duší =====================
     // Skládá se z neviditelného hitboxu (Interaction) a dvou točících se bloků
-    // (ametyst uvnitř, barevné sklo venku), které mění barvu.
+    // (vlastní 3D model z resource packu uvnitř modu), který mění barvu.
 
     private static String transform(double step, float scale, float spinSign, float bob) {
         float theta = (float) (step * Math.PI / 2.0) * spinSign;
-        Quaternionf q = new Quaternionf().rotateY(theta).rotateX(0.62f).rotateZ(0.55f);
-        Vector3f t = new Vector3f(-0.5f * scale, -0.5f * scale, -0.5f * scale).rotate(q);
-        t.y += bob;
+        Quaternionf q = new Quaternionf().rotateY(theta).rotateZ(0.2f);
         return String.format(Locale.ROOT,
                 "{left_rotation:[%.5ff,%.5ff,%.5ff,%.5ff],right_rotation:[0f,0f,0f,1f],"
-                        + "translation:[%.4ff,%.4ff,%.4ff],scale:[%.3ff,%.3ff,%.3ff]}",
-                q.x, q.y, q.z, q.w, t.x, t.y, t.z, scale, scale, scale);
+                        + "translation:[0f,%.4ff,0f],scale:[%.3ff,%.3ff,%.3ff]}",
+                q.x, q.y, q.z, q.w, bob, scale, scale, scale);
+    }
+
+    private static String crystalItem(String color) {
+        return "{id:\"minecraft:stick\",count:1,components:{\"minecraft:item_model\":\"souls:crystal_" + color + "\"}}";
     }
 
     private static void spawnCrystal(MinecraftServer server, CommandSourceStack src) {
@@ -450,14 +450,9 @@ public class SoulsMod implements ModInitializer {
                 "summon minecraft:interaction %.3f %.3f %.3f {width:2.6f,height:3.4f,response:1b,Tags:[\"souls_crystal\"]}",
                 x, y, z));
         cmds.performPrefixedCommand(src, String.format(Locale.ROOT,
-                "summon minecraft:block_display %.3f %.3f %.3f {Tags:[\"souls_crystal_visual\",\"souls_inner\"],"
-                        + "block_state:{Name:\"minecraft:amethyst_block\"},interpolation_duration:20,transformation:%s}",
-                x, y + 1.7, z, transform(0, INNER_SCALE, 1f, 0f)));
-        cmds.performPrefixedCommand(src, String.format(Locale.ROOT,
-                "summon minecraft:block_display %.3f %.3f %.3f {Tags:[\"souls_crystal_visual\",\"souls_outer\"],"
-                        + "block_state:{Name:\"minecraft:lime_stained_glass\"},"
-                        + "interpolation_duration:20,transformation:%s}",
-                x, y + 1.7, z, transform(0, OUTER_SCALE, -1f, 0f)));
+                "summon minecraft:item_display %.3f %.3f %.3f {Tags:[\"souls_crystal_visual\",\"souls_inner\"],"
+                        + "item:%s,interpolation_duration:20,transformation:%s}",
+                x, y + 1.7, z, crystalItem("green"), transform(0, CRYSTAL_SCALE, 1f, 0f)));
     }
 
     private static void runInAllLevels(MinecraftServer server, String command) {
@@ -467,20 +462,15 @@ public class SoulsMod implements ModInitializer {
         }
     }
 
-    /** Každou sekundu: otočení, houpání a změna barvy zářícího obrysu. */
+    /** Každou sekundu: otočení, houpání a změna barvy krystalu (mění se model). */
     private static void animateCrystals(MinecraftServer server, long step) {
         Soul[] souls = Soul.values();
-        String glass = GLASS[(int) (step % GLASS.length)];
+        String color = souls[(int) (step % souls.length)].name().toLowerCase(Locale.ROOT);
         float bob = (float) (Math.sin(step * 1.2) * 0.12);
         runInAllLevels(server, String.format(Locale.ROOT,
-                "execute as @e[type=minecraft:block_display,tag=souls_inner] run data merge entity @s "
-                        + "{start_interpolation:0,interpolation_duration:20,transformation:%s}",
-                transform(step, INNER_SCALE, 1f, bob)));
-        runInAllLevels(server, String.format(Locale.ROOT,
-                "execute as @e[type=minecraft:block_display,tag=souls_outer] run data merge entity @s "
-                        + "{start_interpolation:0,interpolation_duration:20,block_state:{Name:\"minecraft:%s_stained_glass\"},"
-                        + "transformation:%s}",
-                glass, transform(step, OUTER_SCALE, -1f, bob)));
+                "execute as @e[type=minecraft:item_display,tag=souls_inner] run data merge entity @s "
+                        + "{start_interpolation:0,interpolation_duration:20,item:%s,transformation:%s}",
+                crystalItem(color), transform(step, CRYSTAL_SCALE, 1f, bob)));
     }
 
     /** Šest barevných jiskřiček, které neustále krouží kolem krystalu. */
@@ -506,7 +496,7 @@ public class SoulsMod implements ModInitializer {
         MinecraftServer server = w.getServer();
         CommandSourceStack src = server.createCommandSourceStack().withLevel(w).withPosition(center).withSuppressedOutput();
         server.getCommands().performPrefixedCommand(src,
-                "kill @e[type=minecraft:block_display,tag=souls_crystal_visual,distance=..5]");
+                "kill @e[tag=souls_crystal_visual,distance=..5]");
 
         server.getPlayerList().broadcastSystemMessage(
                 Component.literal("Krystal duší se roztříštil! Šest duší se vydalo do světa..."), false);
