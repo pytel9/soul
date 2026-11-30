@@ -29,9 +29,10 @@ import net.minecraft.world.entity.EntitySpawnReason;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.LightningBolt;
-import net.minecraft.world.entity.boss.enderdragon.EndCrystal;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
+import org.joml.Quaternionf;
+import org.joml.Vector3f;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -58,6 +59,8 @@ public class SoulsMod implements ModInitializer {
     private static final int RAGE_SECONDS = 4;         // červená: zvýšený damage
     private static final float HEAL_AMOUNT = 8.0f;     // zelená: 8 = 4 srdíčka
     private static final String CRYSTAL_TAG = "souls_crystal";
+    private static final float INNER_SCALE = 1.6f;    // krystal: vnitřní ametyst
+    private static final float OUTER_SCALE = 2.2f;    // krystal: vnější skleněný obal
     private static final int ORB_TICKS = 100;          // krystal: jak dlouho létají duše (100 = 5 s)
 
     private static final Map<UUID, Soul> roles = new HashMap<>();
@@ -135,18 +138,8 @@ public class SoulsMod implements ModInitializer {
                                         })))
                         .then(Commands.literal("crystal")
                                 .executes(ctx -> {
-                                    ServerPlayer p = ctx.getSource().getPlayerOrException();
-                                    ServerLevel w = (ServerLevel) p.level();
-                                    EndCrystal crystal = EntityType.END_CRYSTAL.create(w, EntitySpawnReason.COMMAND);
-                                    if (crystal == null) return 0;
-                                    crystal.setPos(p.getX(), p.getY(), p.getZ());
-                                    crystal.setShowBottom(false);
-                                    crystal.setInvulnerable(true);
-                                    crystal.addTag(CRYSTAL_TAG);
-                                    crystal.setCustomName(Component.literal("Krystal duší"));
-                                    crystal.setCustomNameVisible(true);
-                                    crystal.setGlowingTag(true);
-                                    w.addFreshEntity(crystal);
+                                    CommandSourceStack src = ctx.getSource().withSuppressedOutput();
+                                    spawnCrystal(src.getServer(), src);
                                     ctx.getSource().sendSuccess(() -> Component.literal(
                                             "Krystal duší byl vytvořen. Rozbij ho útokem."), true);
                                     return 1;
@@ -321,12 +314,89 @@ public class SoulsMod implements ModInitializer {
     }
 
     // ===================== Krystal duší =====================
+    // Skládá se z neviditelného hitboxu (Interaction) a dvou točících se bloků
+    // (ametyst uvnitř, sklo se zářícím obrysem venku), které mění barvu.
+
+    private static String transform(double step, float scale, float spinSign, float bob) {
+        float theta = (float) (step * Math.PI / 2.0) * spinSign;
+        Quaternionf q = new Quaternionf().rotateY(theta).rotateX(0.62f).rotateZ(0.55f);
+        Vector3f t = new Vector3f(-0.5f * scale, -0.5f * scale, -0.5f * scale).rotate(q);
+        t.y += bob;
+        return String.format(Locale.ROOT,
+                "{left_rotation:[%.5ff,%.5ff,%.5ff,%.5ff],right_rotation:[0f,0f,0f,1f],"
+                        + "translation:[%.4ff,%.4ff,%.4ff],scale:[%.3ff,%.3ff,%.3ff]}",
+                q.x, q.y, q.z, q.w, t.x, t.y, t.z, scale, scale, scale);
+    }
+
+    private static void spawnCrystal(MinecraftServer server, CommandSourceStack src) {
+        Vec3 pos = src.getPosition();
+        double yaw = Math.toRadians(src.getRotation().y);
+        double x = pos.x - Math.sin(yaw) * 3.0;
+        double z = pos.z + Math.cos(yaw) * 3.0;
+        double y = pos.y;
+
+        Commands cmds = server.getCommands();
+        cmds.performPrefixedCommand(src, String.format(Locale.ROOT,
+                "summon minecraft:interaction %.3f %.3f %.3f {width:2.6f,height:3.4f,response:1b,Tags:[\"souls_crystal\"]}",
+                x, y, z));
+        cmds.performPrefixedCommand(src, String.format(Locale.ROOT,
+                "summon minecraft:block_display %.3f %.3f %.3f {Tags:[\"souls_crystal_visual\",\"souls_inner\"],"
+                        + "block_state:{Name:\"minecraft:amethyst_block\"},interpolation_duration:20,transformation:%s}",
+                x, y + 1.7, z, transform(0, INNER_SCALE, 1f, 0f)));
+        cmds.performPrefixedCommand(src, String.format(Locale.ROOT,
+                "summon minecraft:block_display %.3f %.3f %.3f {Tags:[\"souls_crystal_visual\",\"souls_outer\"],"
+                        + "block_state:{Name:\"minecraft:white_stained_glass\"},Glowing:1b,glow_color_override:%d,"
+                        + "interpolation_duration:20,transformation:%s}",
+                x, y + 1.7, z, Soul.GREEN.rgb, transform(0, OUTER_SCALE, -1f, 0f)));
+    }
+
+    private static void runInAllLevels(MinecraftServer server, String command) {
+        for (ServerLevel lv : server.getAllLevels()) {
+            CommandSourceStack src = server.createCommandSourceStack().withLevel(lv).withSuppressedOutput();
+            server.getCommands().performPrefixedCommand(src, command);
+        }
+    }
+
+    /** Každou sekundu: otočení, houpání a změna barvy zářícího obrysu. */
+    private static void animateCrystals(MinecraftServer server, long step) {
+        Soul[] souls = Soul.values();
+        int glow = souls[(int) (step % souls.length)].rgb;
+        float bob = (float) (Math.sin(step * 1.2) * 0.12);
+        runInAllLevels(server, String.format(Locale.ROOT,
+                "execute as @e[type=minecraft:block_display,tag=souls_inner] run data merge entity @s "
+                        + "{start_interpolation:0,interpolation_duration:20,transformation:%s}",
+                transform(step, INNER_SCALE, 1f, bob)));
+        runInAllLevels(server, String.format(Locale.ROOT,
+                "execute as @e[type=minecraft:block_display,tag=souls_outer] run data merge entity @s "
+                        + "{start_interpolation:0,interpolation_duration:20,glow_color_override:%d,transformation:%s}",
+                glow, transform(step, OUTER_SCALE, -1f, bob)));
+    }
+
+    /** Šest barevných jiskřiček, které neustále krouží kolem krystalu. */
+    private static void crystalParticles(MinecraftServer server, long now) {
+        Soul[] souls = Soul.values();
+        for (int i = 0; i < souls.length; i++) {
+            double a = now * 0.08 + i * (Math.PI * 2.0 / souls.length);
+            double dx = Math.cos(a) * 1.8;
+            double dz = Math.sin(a) * 1.8;
+            double dy = 1.7 + Math.sin(now * 0.07 + i) * 0.8;
+            int c = souls[i].rgb;
+            runInAllLevels(server, String.format(Locale.ROOT,
+                    "execute as @e[type=minecraft:interaction,tag=souls_crystal] at @s run particle "
+                            + "minecraft:dust{color:[%.2f,%.2f,%.2f],scale:1.3} ~%.3f ~%.3f ~%.3f 0 0 0 0 1 force",
+                    ((c >> 16) & 255) / 255f, ((c >> 8) & 255) / 255f, (c & 255) / 255f, dx, dy, dz));
+        }
+    }
 
     private static void shatterCrystal(ServerLevel w, Entity crystal) {
-        Vec3 center = crystal.position().add(0.0, 1.0, 0.0);
+        Vec3 center = crystal.position().add(0.0, 1.7, 0.0);
         crystal.discard();
 
         MinecraftServer server = w.getServer();
+        CommandSourceStack src = server.createCommandSourceStack().withLevel(w).withPosition(center).withSuppressedOutput();
+        server.getCommands().performPrefixedCommand(src,
+                "kill @e[type=minecraft:block_display,tag=souls_crystal_visual,distance=..5]");
+
         server.getPlayerList().broadcastSystemMessage(
                 Component.literal("Krystal duší se roztříštil! Šest duší se vydalo do světa..."), false);
         w.sendParticles(ParticleTypes.END_ROD, center.x, center.y, center.z, 80, 0.5, 0.5, 0.5, 0.3);
@@ -355,6 +425,9 @@ public class SoulsMod implements ModInitializer {
 
     private static void tick(MinecraftServer server) {
         long now = server.getTickCount();
+
+        if (now % 20 == 0) animateCrystals(server, now / 20);
+        if (now % 3 == 0) crystalParticles(server, now);
 
         if (!tasks.isEmpty()) {
             List<Scheduled> copy = new ArrayList<>(tasks);

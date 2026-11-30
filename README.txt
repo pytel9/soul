@@ -4,7 +4,7 @@ PŘÍKAZY (potřeba být OP):
   /soul give <hráč> <zelena|modra|zluta|ruzova|bila|cervena>
   /soul remove <hráč>
   /soul list
-  /soul crystal   (vytvoří krystal duší tam, kde stojíš; rozbij ho útokem a vyletí 6 barevných duší)
+  /soul crystal   (vytvoří velký animovaný krystal 3 bloky před tebou; rozbij ho útokem a vyletí 6 barevných duší)
 
 KLÁVESY (jdou změnit v Nastavení > Ovládání > Šest duší):
   R = schopnost 1 (všechny role)
