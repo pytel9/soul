@@ -5,6 +5,7 @@ import com.google.gson.reflect.TypeToken;
 import com.mojang.brigadier.arguments.StringArgumentType;
 import net.fabricmc.api.ModInitializer;
 import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.fabricmc.fabric.api.event.player.AttackEntityCallback;
 import net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry;
@@ -98,10 +99,21 @@ public class SoulsMod implements ModInitializer {
             return InteractionResult.PASS;
         });
 
+        // Čítač ticků se s každým spuštěním světa/serveru vynuluje, proto smažeme staré cooldowny a efekty
+        ServerLifecycleEvents.SERVER_STARTING.register(server -> clearRuntimeState());
+        ServerLifecycleEvents.SERVER_STOPPED.register(server -> clearRuntimeState());
+
         loadRoles();
         registerCommands();
         ServerTickEvents.END_SERVER_TICK.register(SoulsMod::tick);
         LOGGER.info("Six Souls načten.");
+    }
+
+    private static void clearRuntimeState() {
+        cooldowns.clear();
+        drowning.clear();
+        frozen.clear();
+        tasks.clear();
     }
 
     // ===================== Příkazy =====================
@@ -181,6 +193,8 @@ public class SoulsMod implements ModInitializer {
         MinecraftServer server = p.level().getServer();
         long now = server.getTickCount();
         long[] cd = cooldowns.computeIfAbsent(p.getUUID(), k -> new long[4]);
+        // pojistka: cooldown nikdy nemůže být delší, než je nastaveno
+        if (cd[slot] - now > soul.cooldownSeconds[slot] * 20L) cd[slot] = 0;
         if (now < cd[slot]) {
             msg(p, "Schopnost se nabíjí: " + (int) Math.ceil((cd[slot] - now) / 20.0) + " s");
             return;
