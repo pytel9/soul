@@ -65,6 +65,7 @@ public class SoulsMod implements ModInitializer {
     private static final float YELLOW_DAMAGE = 8.0f;   // žlutá: damage jednoho blesku (8 = 4 srdíčka, ignoruje armor)
     private static final String CRYSTAL_TAG = "souls_crystal";
     private static final float CRYSTAL_SCALE = 3.0f;  // krystal: velikost (3 = přibližně 3 bloky vysoký)
+    private static final int SPIRAL_TICKS = 40;       // krystal: jak dlouho se duše točí, než se rozletí (40 = 2 s)
     private static final int ORB_TICKS = 100;          // krystal: jak dlouho létají duše (100 = 5 s)
 
     private static final Map<UUID, Soul> roles = new HashMap<>();
@@ -502,23 +503,44 @@ public class SoulsMod implements ModInitializer {
                 Component.literal("Krystal duší se roztříštil! Šest duší se vydalo do světa..."), false);
         w.sendParticles(ParticleTypes.END_ROD, center.x, center.y, center.z, 80, 0.5, 0.5, 0.5, 0.3);
 
+        // každá duše dostane po roztočení náhodný směr, kterým odletí
+        Random rnd = new Random();
+        Vec3[] dirs = new Vec3[Soul.values().length];
+        for (int i = 0; i < dirs.length; i++) {
+            dirs[i] = new Vec3(rnd.nextDouble() * 2 - 1, 0.1 + rnd.nextDouble() * 0.9, rnd.nextDouble() * 2 - 1).normalize();
+        }
+
         long now = server.getTickCount();
         for (int t = 0; t < ORB_TICKS; t++) {
             final int tick = t;
-            tasks.add(new Scheduled(now + t, () -> spawnOrbs(w, center, tick)));
+            tasks.add(new Scheduled(now + t, () -> spawnOrbs(w, center, tick, dirs)));
         }
     }
 
-    /** Šest barevných duší, které se spirálovitě vznášejí vzhůru. */
-    private static void spawnOrbs(ServerLevel w, Vec3 center, int t) {
+    private static Vec3 spiralPos(Vec3 center, int i, int count, int t) {
+        double angle = i * (Math.PI * 2.0 / count) + t * 0.07;
+        double radius = 0.3 + t * 0.04;
+        return new Vec3(center.x + Math.cos(angle) * radius, center.y + t * 0.07, center.z + Math.sin(angle) * radius);
+    }
+
+    /** Šest duší se nejdřív spirálovitě točí vzhůru, potom se každá rozletí náhodným směrem. */
+    private static void spawnOrbs(ServerLevel w, Vec3 center, int t, Vec3[] dirs) {
         Soul[] souls = Soul.values();
         for (int i = 0; i < souls.length; i++) {
-            double angle = i * (Math.PI * 2.0 / souls.length) + t * 0.07;
-            double radius = 0.3 + t * 0.04;
-            double x = center.x + Math.cos(angle) * radius;
-            double y = center.y + t * 0.07;
-            double z = center.z + Math.sin(angle) * radius;
-            w.sendParticles(new DustParticleOptions(souls[i].rgb, 2.0f), x, y, z, 4, 0.05, 0.05, 0.05, 0.0);
+            Vec3 pos;
+            if (t < SPIRAL_TICKS) {
+                pos = spiralPos(center, i, souls.length, t);
+            } else {
+                Vec3 start = spiralPos(center, i, souls.length, SPIRAL_TICKS);
+                pos = start.add(dirs[i].scale((t - SPIRAL_TICKS) * 0.35));
+                if (t == SPIRAL_TICKS) {
+                    w.sendParticles(ParticleTypes.END_ROD, start.x, start.y, start.z, 25, 0.2, 0.2, 0.2, 0.15);
+                }
+            }
+            w.sendParticles(new DustParticleOptions(souls[i].rgb, 2.0f), pos.x, pos.y, pos.z, 4, 0.05, 0.05, 0.05, 0.0);
+            if (t >= SPIRAL_TICKS && t % 2 == 0) {
+                w.sendParticles(ParticleTypes.END_ROD, pos.x, pos.y, pos.z, 1, 0.05, 0.05, 0.05, 0.0);
+            }
         }
     }
 
