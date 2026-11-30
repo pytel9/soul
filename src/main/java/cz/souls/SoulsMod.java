@@ -6,6 +6,7 @@ import com.mojang.brigadier.arguments.StringArgumentType;
 import net.fabricmc.api.ModInitializer;
 import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
+import net.fabricmc.fabric.api.event.player.AttackEntityCallback;
 import net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
 import net.fabricmc.loader.api.FabricLoader;
@@ -13,18 +14,22 @@ import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.commands.SharedSuggestionProvider;
 import net.minecraft.commands.arguments.EntityArgument;
+import net.minecraft.core.particles.DustParticleOptions;
 import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.permissions.Permissions;
+import net.minecraft.world.InteractionResult;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.effect.MobEffects;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntitySpawnReason;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.LightningBolt;
+import net.minecraft.world.entity.boss.enderdragon.EndCrystal;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import org.slf4j.Logger;
@@ -52,6 +57,8 @@ public class SoulsMod implements ModInitializer {
     private static final int BURN_SECONDS = 8;         // červená: zapálení
     private static final int RAGE_SECONDS = 4;         // červená: zvýšený damage
     private static final float HEAL_AMOUNT = 8.0f;     // zelená: 8 = 4 srdíčka
+    private static final String CRYSTAL_TAG = "souls_crystal";
+    private static final int ORB_TICKS = 100;          // krystal: jak dlouho létají duše (100 = 5 s)
 
     private static final Map<UUID, Soul> roles = new HashMap<>();
     private static final Map<UUID, long[]> cooldowns = new HashMap<>();
@@ -73,6 +80,15 @@ public class SoulsMod implements ModInitializer {
 
         ServerPlayNetworking.registerGlobalReceiver(AbilityPayload.TYPE,
                 (payload, context) -> useAbility(context.player(), payload.slot()));
+
+        // Rozbití krystalu duší (útok na něj)
+        AttackEntityCallback.EVENT.register((player, level, hand, entity, hit) -> {
+            if (level instanceof ServerLevel sl && entity.getTags().contains(CRYSTAL_TAG)) {
+                shatterCrystal(sl, entity);
+                return InteractionResult.SUCCESS;
+            }
+            return InteractionResult.PASS;
+        });
 
         loadRoles();
         registerCommands();
@@ -117,6 +133,24 @@ public class SoulsMod implements ModInitializer {
                                                     "Duše hráče " + target.getName().getString() + " byla odebrána."), true);
                                             return 1;
                                         })))
+                        .then(Commands.literal("crystal")
+                                .executes(ctx -> {
+                                    ServerPlayer p = ctx.getSource().getPlayerOrException();
+                                    ServerLevel w = (ServerLevel) p.level();
+                                    EndCrystal crystal = EntityType.END_CRYSTAL.create(w, EntitySpawnReason.COMMAND);
+                                    if (crystal == null) return 0;
+                                    crystal.setPos(p.getX(), p.getY(), p.getZ());
+                                    crystal.setShowBottom(false);
+                                    crystal.setInvulnerable(true);
+                                    crystal.addTag(CRYSTAL_TAG);
+                                    crystal.setCustomName(Component.literal("Krystal duší"));
+                                    crystal.setCustomNameVisible(true);
+                                    crystal.setGlowingTag(true);
+                                    w.addFreshEntity(crystal);
+                                    ctx.getSource().sendSuccess(() -> Component.literal(
+                                            "Krystal duší byl vytvořen. Rozbij ho útokem."), true);
+                                    return 1;
+                                }))
                         .then(Commands.literal("list")
                                 .executes(ctx -> {
                                     CommandSourceStack source = ctx.getSource();
@@ -284,6 +318,37 @@ public class SoulsMod implements ModInitializer {
         p.addEffect(new MobEffectInstance(MobEffects.STRENGTH, RAGE_SECONDS * 20, 3));
         msg(p, "Démonská zuřivost!");
         return true;
+    }
+
+    // ===================== Krystal duší =====================
+
+    private static void shatterCrystal(ServerLevel w, Entity crystal) {
+        Vec3 center = crystal.position().add(0.0, 1.0, 0.0);
+        crystal.discard();
+
+        MinecraftServer server = w.getServer();
+        server.getPlayerList().broadcastSystemMessage(
+                Component.literal("Krystal duší se roztříštil! Šest duší se vydalo do světa..."), false);
+        w.sendParticles(ParticleTypes.END_ROD, center.x, center.y, center.z, 80, 0.5, 0.5, 0.5, 0.3);
+
+        long now = server.getTickCount();
+        for (int t = 0; t < ORB_TICKS; t++) {
+            final int tick = t;
+            tasks.add(new Scheduled(now + t, () -> spawnOrbs(w, center, tick)));
+        }
+    }
+
+    /** Šest barevných duší, které se spirálovitě vznášejí vzhůru. */
+    private static void spawnOrbs(ServerLevel w, Vec3 center, int t) {
+        Soul[] souls = Soul.values();
+        for (int i = 0; i < souls.length; i++) {
+            double angle = i * (Math.PI * 2.0 / souls.length) + t * 0.07;
+            double radius = 0.3 + t * 0.04;
+            double x = center.x + Math.cos(angle) * radius;
+            double y = center.y + t * 0.07;
+            double z = center.z + Math.sin(angle) * radius;
+            w.sendParticles(new DustParticleOptions(souls[i].rgb, 2.0f), x, y, z, 4, 0.05, 0.05, 0.05, 0.0);
+        }
     }
 
     // ===================== Tick =====================
