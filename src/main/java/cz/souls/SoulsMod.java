@@ -15,6 +15,7 @@ import net.minecraft.commands.Commands;
 import net.minecraft.commands.SharedSuggestionProvider;
 import net.minecraft.commands.arguments.EntityArgument;
 import net.minecraft.core.particles.DustParticleOptions;
+import net.minecraft.core.particles.ParticleOptions;
 import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
@@ -61,6 +62,7 @@ public class SoulsMod implements ModInitializer {
     private static final String CRYSTAL_TAG = "souls_crystal";
     private static final float INNER_SCALE = 1.6f;    // krystal: vnitřní ametyst
     private static final float OUTER_SCALE = 2.2f;    // krystal: vnější skleněný obal
+    private static final String[] GLASS = {"lime", "blue", "yellow", "pink", "white", "red"};
     private static final int ORB_TICKS = 100;          // krystal: jak dlouho létají duše (100 = 5 s)
 
     private static final Map<UUID, Soul> roles = new HashMap<>();
@@ -184,11 +186,11 @@ public class SoulsMod implements ModInitializer {
         boolean used = switch (soul) {
             case GREEN -> heal(p);
             case BLUE -> drown(p, now);
-            case YELLOW -> lightning(p, new Random().nextBoolean() ? 2 : 1, now);
+            case YELLOW -> lightning(p, new Random().nextBoolean() ? 2 : 1, now, Soul.YELLOW.rgb);
             case PINK -> freeze(p, now);
             case WHITE -> flash(p, server);
             case RED -> switch (slot) {
-                case 0 -> lightning(p, 3, now);
+                case 0 -> lightning(p, 3, now, Soul.RED.rgb);
                 case 1 -> ignite(p);
                 case 2 -> wither(p);
                 case 3 -> rage(p);
@@ -228,14 +230,78 @@ public class SoulsMod implements ModInitializer {
         return t;
     }
 
+    // ===== Pomocné animace (částice) =====
+
+    private static Vec3 center(LivingEntity e) {
+        return e.position().add(0.0, e.getBbHeight() / 2.0, 0.0);
+    }
+
+    private static void dust(ServerLevel w, Vec3 pos, int rgb, float size) {
+        w.sendParticles(new DustParticleOptions(rgb, size), pos.x, pos.y, pos.z, 1, 0.0, 0.0, 0.0, 0.0);
+    }
+
+    /** Barevný paprsek z kouzelníka na cíl. */
+    private static void beam(ServerLevel w, Vec3 from, Vec3 to, int rgb) {
+        Vec3 d = to.subtract(from);
+        double len = d.length();
+        if (len < 0.1) return;
+        Vec3 step = d.scale(0.5 / len);
+        int n = (int) (len / 0.5);
+        Vec3 pos = from;
+        for (int i = 0; i <= n; i++) {
+            dust(w, pos, rgb, 1.2f);
+            pos = pos.add(step);
+        }
+    }
+
+    private static void ring(ServerLevel w, Vec3 c, double radius, int rgb, int points) {
+        for (int i = 0; i < points; i++) {
+            double a = i * (Math.PI * 2.0 / points);
+            dust(w, new Vec3(c.x + Math.cos(a) * radius, c.y, c.z + Math.sin(a) * radius), rgb, 1.5f);
+        }
+    }
+
+    /** Postupně se zvětšující kruhy kolem bodu. */
+    private static void expandingRings(MinecraftServer server, ServerLevel w, Vec3 c, int rgb,
+                                       double maxRadius, int ticks) {
+        long now = server.getTickCount();
+        for (int t = 0; t < ticks; t++) {
+            final double radius = 0.5 + (t + 1) * (maxRadius / ticks);
+            tasks.add(new Scheduled(now + t, () -> ring(w, c, radius, rgb, 36)));
+        }
+    }
+
+    /** Šroubovice částic, která se točí kolem entity po celou dobu účinku. */
+    private static void aura(MinecraftServer server, LivingEntity e, int rgb, ParticleOptions extra, int ticks) {
+        long now = server.getTickCount();
+        for (int t = 0; t < ticks; t += 2) {
+            final int tt = t;
+            tasks.add(new Scheduled(now + t, () -> {
+                if (!e.isAlive() || !(e.level() instanceof ServerLevel w)) return;
+                double h = e.getBbHeight();
+                double y = e.getY() + ((tt % 40) / 40.0) * h;
+                for (int k = 0; k < 2; k++) {
+                    double ang = tt * 0.3 + k * Math.PI;
+                    Vec3 pos = new Vec3(e.getX() + Math.cos(ang) * 0.7, y, e.getZ() + Math.sin(ang) * 0.7);
+                    dust(w, pos, rgb, 1.3f);
+                    if (extra != null) w.sendParticles(extra, pos.x, pos.y, pos.z, 1, 0.1, 0.1, 0.1, 0.0);
+                }
+            }));
+        }
+    }
+
     // ZELENÁ – léčení
     private static boolean heal(ServerPlayer p) {
         ServerLevel w = (ServerLevel) p.level();
+        MinecraftServer server = w.getServer();
+        int rgb = Soul.GREEN.rgb;
         for (ServerPlayer o : w.getPlayers(pl -> pl.distanceToSqr(p) <= 100.0)) {
             o.heal(HEAL_AMOUNT);
             o.addEffect(new MobEffectInstance(MobEffects.REGENERATION, 100, 1));
-            w.sendParticles(ParticleTypes.HAPPY_VILLAGER, o.getX(), o.getY() + 1.0, o.getZ(), 15, 0.4, 0.6, 0.4, 0.0);
+            w.sendParticles(ParticleTypes.HAPPY_VILLAGER, o.getX(), o.getY() + 1.0, o.getZ(), 20, 0.4, 0.6, 0.4, 0.0);
+            aura(server, o, rgb, ParticleTypes.HAPPY_VILLAGER, 40);
         }
+        expandingRings(server, w, p.position().add(0.0, 0.1, 0.0), rgb, 10.0, 12);
         msg(p, "Zelená duše léčí všechny okolo tebe.");
         return true;
     }
@@ -245,17 +311,28 @@ public class SoulsMod implements ModInitializer {
         LivingEntity t = requireTarget(p);
         if (t == null) return false;
         drowning.put(t, now + DROWN_SECONDS * 20L);
+        ServerLevel w = (ServerLevel) p.level();
+        int rgb = Soul.BLUE.rgb;
+        beam(w, p.getEyePosition().add(0.0, -0.3, 0.0), center(t), rgb);
+        w.sendParticles(ParticleTypes.SPLASH, t.getX(), t.getY() + 1.0, t.getZ(), 60, 0.5, 0.8, 0.5, 0.2);
+        aura(w.getServer(), t, rgb, ParticleTypes.BUBBLE, DROWN_SECONDS * 20);
         msg(p, "Protivník se dusí!");
         return true;
     }
 
     // ŽLUTÁ / ČERVENÁ – blesky
-    private static boolean lightning(ServerPlayer p, int count, long now) {
+    private static boolean lightning(ServerPlayer p, int count, long now, int rgb) {
         LivingEntity t = requireTarget(p);
         if (t == null) return false;
+        beam((ServerLevel) p.level(), p.getEyePosition().add(0.0, -0.3, 0.0), center(t), rgb);
         for (int i = 0; i < count; i++) {
             tasks.add(new Scheduled(now + i * 8L, () -> {
-                if (t.isAlive() && t.level() instanceof ServerLevel w) strike(w, t.position(), p);
+                if (t.isAlive() && t.level() instanceof ServerLevel w) {
+                    strike(w, t.position(), p);
+                    w.sendParticles(ParticleTypes.ELECTRIC_SPARK, t.getX(), t.getY() + 1.0, t.getZ(),
+                            40, 0.6, 1.0, 0.6, 0.3);
+                    ring(w, t.position().add(0.0, 0.1, 0.0), 1.5, rgb, 24);
+                }
             }));
         }
         return true;
@@ -274,6 +351,11 @@ public class SoulsMod implements ModInitializer {
         LivingEntity t = requireTarget(p);
         if (t == null) return false;
         frozen.put(t, new Frozen(now + FREEZE_SECONDS * 20L, t.position()));
+        ServerLevel w = (ServerLevel) p.level();
+        int rgb = Soul.PINK.rgb;
+        beam(w, p.getEyePosition().add(0.0, -0.3, 0.0), center(t), rgb);
+        w.sendParticles(ParticleTypes.SNOWFLAKE, t.getX(), t.getY() + 1.0, t.getZ(), 60, 0.5, 0.8, 0.5, 0.05);
+        aura(w.getServer(), t, rgb, ParticleTypes.SNOWFLAKE, FREEZE_SECONDS * 20);
         msg(p, "Protivník je zmrazen.");
         return true;
     }
@@ -286,6 +368,11 @@ public class SoulsMod implements ModInitializer {
                 ServerPlayNetworking.send(o, new FlashPayload(FLASH_SECONDS * 20));
             }
         }
+        ServerLevel w = (ServerLevel) p.level();
+        Vec3 c = p.position().add(0.0, 1.0, 0.0);
+        w.sendParticles(ParticleTypes.END_ROD, c.x, c.y, c.z, 120, 0.3, 0.6, 0.3, 0.4);
+        expandingRings(server, w, p.position().add(0.0, 0.1, 0.0), Soul.WHITE.rgb, 15.0, 15);
+        expandingRings(server, w, p.position().add(0.0, 1.0, 0.0), Soul.WHITE.rgb, 12.0, 12);
         msg(p, "Bílá záře!");
         return true;
     }
@@ -295,6 +382,10 @@ public class SoulsMod implements ModInitializer {
         LivingEntity t = requireTarget(p);
         if (t == null) return false;
         t.igniteForSeconds((float) BURN_SECONDS);
+        ServerLevel w = (ServerLevel) p.level();
+        beam(w, p.getEyePosition().add(0.0, -0.3, 0.0), center(t), 0xFF6A00);
+        w.sendParticles(ParticleTypes.FLAME, t.getX(), t.getY() + 1.0, t.getZ(), 60, 0.4, 0.8, 0.4, 0.08);
+        aura(w.getServer(), t, 0xFF6A00, ParticleTypes.FLAME, BURN_SECONDS * 20);
         return true;
     }
 
@@ -303,19 +394,28 @@ public class SoulsMod implements ModInitializer {
         LivingEntity t = requireTarget(p);
         if (t == null) return false;
         t.addEffect(new MobEffectInstance(MobEffects.WITHER, WITHER_SECONDS * 20, 1));
+        ServerLevel w = (ServerLevel) p.level();
+        beam(w, p.getEyePosition().add(0.0, -0.3, 0.0), center(t), 0x330033);
+        w.sendParticles(ParticleTypes.SMOKE, t.getX(), t.getY() + 1.0, t.getZ(), 60, 0.4, 0.8, 0.4, 0.05);
+        aura(w.getServer(), t, 0x330033, ParticleTypes.SMOKE, WITHER_SECONDS * 20);
         return true;
     }
 
     // ČERVENÁ – krátký výbuch síly
     private static boolean rage(ServerPlayer p) {
         p.addEffect(new MobEffectInstance(MobEffects.STRENGTH, RAGE_SECONDS * 20, 3));
+        ServerLevel w = (ServerLevel) p.level();
+        MinecraftServer server = w.getServer();
+        w.sendParticles(ParticleTypes.FLAME, p.getX(), p.getY() + 1.0, p.getZ(), 60, 0.4, 0.8, 0.4, 0.1);
+        expandingRings(server, w, p.position().add(0.0, 0.1, 0.0), Soul.RED.rgb, 6.0, 10);
+        aura(server, p, Soul.RED.rgb, ParticleTypes.ANGRY_VILLAGER, RAGE_SECONDS * 20);
         msg(p, "Démonská zuřivost!");
         return true;
     }
 
     // ===================== Krystal duší =====================
     // Skládá se z neviditelného hitboxu (Interaction) a dvou točících se bloků
-    // (ametyst uvnitř, sklo se zářícím obrysem venku), které mění barvu.
+    // (ametyst uvnitř, barevné sklo venku), které mění barvu.
 
     private static String transform(double step, float scale, float spinSign, float bob) {
         float theta = (float) (step * Math.PI / 2.0) * spinSign;
@@ -345,9 +445,9 @@ public class SoulsMod implements ModInitializer {
                 x, y + 1.7, z, transform(0, INNER_SCALE, 1f, 0f)));
         cmds.performPrefixedCommand(src, String.format(Locale.ROOT,
                 "summon minecraft:block_display %.3f %.3f %.3f {Tags:[\"souls_crystal_visual\",\"souls_outer\"],"
-                        + "block_state:{Name:\"minecraft:white_stained_glass\"},Glowing:1b,glow_color_override:%d,"
+                        + "block_state:{Name:\"minecraft:lime_stained_glass\"},"
                         + "interpolation_duration:20,transformation:%s}",
-                x, y + 1.7, z, Soul.GREEN.rgb, transform(0, OUTER_SCALE, -1f, 0f)));
+                x, y + 1.7, z, transform(0, OUTER_SCALE, -1f, 0f)));
     }
 
     private static void runInAllLevels(MinecraftServer server, String command) {
@@ -360,7 +460,7 @@ public class SoulsMod implements ModInitializer {
     /** Každou sekundu: otočení, houpání a změna barvy zářícího obrysu. */
     private static void animateCrystals(MinecraftServer server, long step) {
         Soul[] souls = Soul.values();
-        int glow = souls[(int) (step % souls.length)].rgb;
+        String glass = GLASS[(int) (step % GLASS.length)];
         float bob = (float) (Math.sin(step * 1.2) * 0.12);
         runInAllLevels(server, String.format(Locale.ROOT,
                 "execute as @e[type=minecraft:block_display,tag=souls_inner] run data merge entity @s "
@@ -368,8 +468,9 @@ public class SoulsMod implements ModInitializer {
                 transform(step, INNER_SCALE, 1f, bob)));
         runInAllLevels(server, String.format(Locale.ROOT,
                 "execute as @e[type=minecraft:block_display,tag=souls_outer] run data merge entity @s "
-                        + "{start_interpolation:0,interpolation_duration:20,glow_color_override:%d,transformation:%s}",
-                glow, transform(step, OUTER_SCALE, -1f, bob)));
+                        + "{start_interpolation:0,interpolation_duration:20,block_state:{Name:\"minecraft:%s_stained_glass\"},"
+                        + "transformation:%s}",
+                glass, transform(step, OUTER_SCALE, -1f, bob)));
     }
 
     /** Šest barevných jiskřiček, které neustále krouží kolem krystalu. */
