@@ -57,10 +57,11 @@ public class SoulsMod implements ModInitializer {
     private static final int FLASH_SECONDS = 5;        // bílá: bílá obrazovka
     private static final int WITHER_SECONDS = 10;      // červená: wither
     private static final int BURN_SECONDS = 8;         // červená: zapálení
-    private static final int RAGE_SECONDS = 4;         // červená: zvýšený damage
+    private static final int RAGE_SECONDS = 8;         // červená: Strength (zvýšený damage)
     private static final float HEAL_AMOUNT = 8.0f;     // zelená: 8 = 4 srdíčka
     private static final int REGEN_SECONDS = 10;       // zelená: délka regenerace
     private static final int REGEN_AMPLIFIER = 3;      // zelená: 3 = Regenerace IV
+    private static final float RED_DAMAGE = 4.0f;      // červená: damage jednoho blesku (4 = 2 srdíčka, ignoruje armor)
     private static final float YELLOW_DAMAGE = 8.0f;   // žlutá: damage jednoho blesku (8 = 4 srdíčka, ignoruje armor)
     private static final String CRYSTAL_TAG = "souls_crystal";
     private static final float INNER_SCALE = 1.6f;    // krystal: vnitřní ametyst
@@ -193,7 +194,7 @@ public class SoulsMod implements ModInitializer {
             case PINK -> freeze(p, now);
             case WHITE -> flash(p, server);
             case RED -> switch (slot) {
-                case 0 -> lightning(p, 3, now, Soul.RED.rgb, 0.0f);
+                case 0 -> lightning(p, 3, now, Soul.RED.rgb, RED_DAMAGE);
                 case 1 -> ignite(p);
                 case 2 -> wither(p);
                 case 3 -> rage(p);
@@ -589,9 +590,13 @@ public class SoulsMod implements ModInitializer {
             }
         }
 
-        // Pasivka červené: trvale vyšší damage (Strength I)
+        // Pasivky: modrá = dýchání pod vodou + rychlé plavání, červená = trvale vyšší damage (Strength I)
         if (now % 20 == 0) {
             for (ServerPlayer p : server.getPlayerList().getPlayers()) {
+                if (roles.get(p.getUUID()) == Soul.BLUE) {
+                    p.addEffect(new MobEffectInstance(MobEffects.WATER_BREATHING, 60, 0, true, false, false));
+                    p.addEffect(new MobEffectInstance(MobEffects.DOLPHINS_GRACE, 60, 0, true, false, false));
+                }
                 if (roles.get(p.getUUID()) == Soul.RED) {
                     MobEffectInstance cur = p.getEffect(MobEffects.STRENGTH);
                     if (cur == null || cur.getAmplifier() < 1) {
