@@ -59,6 +59,9 @@ public class SoulsMod implements ModInitializer {
     private static final int BURN_SECONDS = 8;         // červená: zapálení
     private static final int RAGE_SECONDS = 4;         // červená: zvýšený damage
     private static final float HEAL_AMOUNT = 8.0f;     // zelená: 8 = 4 srdíčka
+    private static final int REGEN_SECONDS = 10;       // zelená: délka regenerace
+    private static final int REGEN_AMPLIFIER = 3;      // zelená: 3 = Regenerace IV
+    private static final float YELLOW_DAMAGE = 8.0f;   // žlutá: damage jednoho blesku (8 = 4 srdíčka, ignoruje armor)
     private static final String CRYSTAL_TAG = "souls_crystal";
     private static final float INNER_SCALE = 1.6f;    // krystal: vnitřní ametyst
     private static final float OUTER_SCALE = 2.2f;    // krystal: vnější skleněný obal
@@ -186,11 +189,11 @@ public class SoulsMod implements ModInitializer {
         boolean used = switch (soul) {
             case GREEN -> heal(p);
             case BLUE -> drown(p, now);
-            case YELLOW -> lightning(p, new Random().nextBoolean() ? 2 : 1, now, Soul.YELLOW.rgb);
+            case YELLOW -> lightning(p, new Random().nextBoolean() ? 2 : 1, now, Soul.YELLOW.rgb, YELLOW_DAMAGE);
             case PINK -> freeze(p, now);
             case WHITE -> flash(p, server);
             case RED -> switch (slot) {
-                case 0 -> lightning(p, 3, now, Soul.RED.rgb);
+                case 0 -> lightning(p, 3, now, Soul.RED.rgb, 0.0f);
                 case 1 -> ignite(p);
                 case 2 -> wither(p);
                 case 3 -> rage(p);
@@ -297,9 +300,9 @@ public class SoulsMod implements ModInitializer {
         int rgb = Soul.GREEN.rgb;
         for (ServerPlayer o : w.getPlayers(pl -> pl.distanceToSqr(p) <= 100.0)) {
             o.heal(HEAL_AMOUNT);
-            o.addEffect(new MobEffectInstance(MobEffects.REGENERATION, 100, 1));
+            o.addEffect(new MobEffectInstance(MobEffects.REGENERATION, REGEN_SECONDS * 20, REGEN_AMPLIFIER));
             w.sendParticles(ParticleTypes.HAPPY_VILLAGER, o.getX(), o.getY() + 1.0, o.getZ(), 20, 0.4, 0.6, 0.4, 0.0);
-            aura(server, o, rgb, ParticleTypes.HAPPY_VILLAGER, 40);
+            aura(server, o, rgb, ParticleTypes.HAPPY_VILLAGER, REGEN_SECONDS * 20);
         }
         expandingRings(server, w, p.position().add(0.0, 0.1, 0.0), rgb, 10.0, 12);
         msg(p, "Zelená duše léčí všechny okolo tebe.");
@@ -321,14 +324,19 @@ public class SoulsMod implements ModInitializer {
     }
 
     // ŽLUTÁ / ČERVENÁ – blesky
-    private static boolean lightning(ServerPlayer p, int count, long now, int rgb) {
+    // damage > 0: blesk je jen vizuální a cíli ublíží pevný damage, který ignoruje armor
+    private static boolean lightning(ServerPlayer p, int count, long now, int rgb, float damage) {
         LivingEntity t = requireTarget(p);
         if (t == null) return false;
         beam((ServerLevel) p.level(), p.getEyePosition().add(0.0, -0.3, 0.0), center(t), rgb);
+        long gap = damage > 0 ? 12L : 8L;
         for (int i = 0; i < count; i++) {
-            tasks.add(new Scheduled(now + i * 8L, () -> {
+            tasks.add(new Scheduled(now + i * gap, () -> {
                 if (t.isAlive() && t.level() instanceof ServerLevel w) {
-                    strike(w, t.position(), p);
+                    strike(w, t.position(), p, damage > 0);
+                    if (damage > 0) {
+                        t.hurtServer(w, w.damageSources().indirectMagic(p, p), damage);
+                    }
                     w.sendParticles(ParticleTypes.ELECTRIC_SPARK, t.getX(), t.getY() + 1.0, t.getZ(),
                             40, 0.6, 1.0, 0.6, 0.3);
                     ring(w, t.position().add(0.0, 0.1, 0.0), 1.5, rgb, 24);
@@ -338,11 +346,12 @@ public class SoulsMod implements ModInitializer {
         return true;
     }
 
-    private static void strike(ServerLevel w, Vec3 pos, ServerPlayer caster) {
+    private static void strike(ServerLevel w, Vec3 pos, ServerPlayer caster, boolean visualOnly) {
         LightningBolt bolt = EntityType.LIGHTNING_BOLT.create(w, EntitySpawnReason.TRIGGERED);
         if (bolt == null) return;
         bolt.setPos(pos.x, pos.y, pos.z);
         bolt.setCause(caster);
+        bolt.setVisualOnly(visualOnly);
         w.addFreshEntity(bolt);
     }
 
