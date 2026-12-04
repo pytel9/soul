@@ -8,6 +8,7 @@ import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.fabricmc.fabric.api.event.player.AttackEntityCallback;
+import net.fabricmc.fabric.api.event.player.UseEntityCallback;
 import net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
 import net.fabricmc.loader.api.FabricLoader;
@@ -23,6 +24,7 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.permissions.Permissions;
+import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.effect.MobEffects;
@@ -31,6 +33,7 @@ import net.minecraft.world.entity.EntitySpawnReason;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.LightningBolt;
+import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Quaternionf;
@@ -65,6 +68,7 @@ public class SoulsMod implements ModInitializer {
     private static final float RED_DAMAGE = 4.0f;      // červená: damage jednoho blesku (4 = 2 srdíčka, ignoruje armor)
     private static final float YELLOW_DAMAGE = 8.0f;   // žlutá: damage jednoho blesku (8 = 4 srdíčka, ignoruje armor)
     private static final String CRYSTAL_TAG = "souls_crystal";
+    private static final String SOUL_TAG_PREFIX = "souls_soul_";   // krystal, který posedne hráče (souls_soul_green ...)
     private static final float CRYSTAL_SCALE = 3.0f;  // krystal: velikost (3 = přibližně 3 bloky vysoký)
     private static final int SPIRAL_TICKS = 40;       // krystal: jak dlouho se duše točí, než se rozletí (40 = 2 s)
     private static final int ORB_TICKS = 100;          // krystal: jak dlouho létají duše (100 = 5 s)
@@ -90,10 +94,19 @@ public class SoulsMod implements ModInitializer {
         ServerPlayNetworking.registerGlobalReceiver(AbilityPayload.TYPE,
                 (payload, context) -> useAbility(context.player(), payload.slot()));
 
-        // Rozbití krystalu duší (útok na něj)
+        // Rozbití krystalu duší (útok na něj) a posednutí hráče barevným krystalem (útok i pravý klik)
         AttackEntityCallback.EVENT.register((player, level, hand, entity, hit) -> {
-            if (level instanceof ServerLevel sl && entity.getTags().contains(CRYSTAL_TAG)) {
-                shatterCrystal(sl, entity);
+            if (level instanceof ServerLevel sl) {
+                if (entity.getTags().contains(CRYSTAL_TAG)) {
+                    shatterCrystal(sl, entity);
+                    return InteractionResult.SUCCESS;
+                }
+                if (possess(sl, player, entity)) return InteractionResult.SUCCESS;
+            }
+            return InteractionResult.PASS;
+        });
+        UseEntityCallback.EVENT.register((player, level, hand, entity, hit) -> {
+            if (hand == InteractionHand.MAIN_HAND && level instanceof ServerLevel sl && possess(sl, player, entity)) {
                 return InteractionResult.SUCCESS;
             }
             return InteractionResult.PASS;
@@ -156,11 +169,35 @@ public class SoulsMod implements ModInitializer {
                         .then(Commands.literal("crystal")
                                 .executes(ctx -> {
                                     CommandSourceStack src = ctx.getSource().withSuppressedOutput();
-                                    spawnCrystal(src.getServer(), src);
+                                    spawnCrystal(src.getServer(), src, null);
                                     ctx.getSource().sendSuccess(() -> Component.literal(
                                             "Krystal duší byl vytvořen. Rozbij ho útokem."), true);
                                     return 1;
                                 }))
+                        .then(Commands.literal("kristal")
+                                .executes(ctx -> {
+                                    CommandSourceStack src = ctx.getSource().withSuppressedOutput();
+                                    spawnCrystal(src.getServer(), src, null);
+                                    ctx.getSource().sendSuccess(() -> Component.literal(
+                                            "Krystal duší byl vytvořen. Rozbij ho útokem."), true);
+                                    return 1;
+                                })
+                                .then(Commands.argument("color", StringArgumentType.word())
+                                        .suggests((ctx, builder) -> SharedSuggestionProvider.suggest(
+                                                Arrays.stream(Soul.values()).map(x -> x.id), builder))
+                                        .executes(ctx -> {
+                                            Soul soul = Soul.byId(StringArgumentType.getString(ctx, "color"));
+                                            if (soul == null) {
+                                                ctx.getSource().sendFailure(Component.literal(
+                                                        "Neznámá barva. Použij: zelena, modra, zluta, ruzova, bila, cervena"));
+                                                return 0;
+                                            }
+                                            CommandSourceStack src = ctx.getSource().withSuppressedOutput();
+                                            spawnCrystal(src.getServer(), src, soul);
+                                            ctx.getSource().sendSuccess(() -> Component.literal(
+                                                    "Vytvořen krystal: " + soul.title + ". Kdo se ho dotkne, bude posednut."), true);
+                                            return 1;
+                                        })))
                         .then(Commands.literal("list")
                                 .executes(ctx -> {
                                     CommandSourceStack source = ctx.getSource();
@@ -453,21 +490,26 @@ public class SoulsMod implements ModInitializer {
         return "{id:\"minecraft:stick\",count:1,components:{\"minecraft:item_model\":\"souls:crystal_" + color + "\"}}";
     }
 
-    private static void spawnCrystal(MinecraftServer server, CommandSourceStack src) {
+    /** soul == null: duhový krystal, který se rozbije a uvolní šest duší; jinak krystal, který posedne hráče. */
+    private static void spawnCrystal(MinecraftServer server, CommandSourceStack src, Soul soul) {
         Vec3 pos = src.getPosition();
         double yaw = Math.toRadians(src.getRotation().y);
         double x = pos.x - Math.sin(yaw) * 3.0;
         double z = pos.z + Math.cos(yaw) * 3.0;
         double y = pos.y;
 
+        String hitboxTag = soul == null ? CRYSTAL_TAG : SOUL_TAG_PREFIX + soul.name().toLowerCase(Locale.ROOT);
+        String visualTags = soul == null ? "\"souls_crystal_visual\",\"souls_inner\"" : "\"souls_crystal_visual\",\"souls_fixed\"";
+        String color = soul == null ? "green" : soul.name().toLowerCase(Locale.ROOT);
+
         Commands cmds = server.getCommands();
         cmds.performPrefixedCommand(src, String.format(Locale.ROOT,
-                "summon minecraft:interaction %.3f %.3f %.3f {width:2.6f,height:3.4f,response:1b,Tags:[\"souls_crystal\"]}",
-                x, y, z));
+                "summon minecraft:interaction %.3f %.3f %.3f {width:2.6f,height:3.4f,response:1b,Tags:[\"%s\"]}",
+                x, y, z, hitboxTag));
         cmds.performPrefixedCommand(src, String.format(Locale.ROOT,
-                "summon minecraft:item_display %.3f %.3f %.3f {Tags:[\"souls_crystal_visual\",\"souls_inner\"],"
+                "summon minecraft:item_display %.3f %.3f %.3f {Tags:[%s],"
                         + "item:%s,interpolation_duration:20,transformation:%s}",
-                x, y + 1.7, z, crystalItem("green"), transform(0, CRYSTAL_SCALE, 1f, 0f)));
+                x, y + 1.7, z, visualTags, crystalItem(color), transform(0, CRYSTAL_SCALE, 1f, 0f)));
     }
 
     private static void runInAllLevels(MinecraftServer server, String command) {
@@ -486,6 +528,78 @@ public class SoulsMod implements ModInitializer {
                 "execute as @e[type=minecraft:item_display,tag=souls_inner] run data merge entity @s "
                         + "{start_interpolation:0,interpolation_duration:20,item:%s,transformation:%s}",
                 crystalItem(color), transform(step, CRYSTAL_SCALE, 1f, bob)));
+        // jednobarevné krystaly: jen otáčení a houpání
+        runInAllLevels(server, String.format(Locale.ROOT,
+                "execute as @e[type=minecraft:item_display,tag=souls_fixed] run data merge entity @s "
+                        + "{start_interpolation:0,interpolation_duration:20,transformation:%s}",
+                transform(step, CRYSTAL_SCALE, 1f, bob)));
+    }
+
+    /** Jednobarevné krystaly: dvě jiskřičky jejich barvy krouží kolem nich. */
+    private static void soulCrystalParticles(MinecraftServer server, long now) {
+        for (Soul so : Soul.values()) {
+            int c = so.rgb;
+            for (int k = 0; k < 2; k++) {
+                double a = now * 0.1 + k * Math.PI;
+                double dx = Math.cos(a) * 1.5;
+                double dz = Math.sin(a) * 1.5;
+                double dy = 1.7 + Math.sin(now * 0.08 + k) * 0.8;
+                runInAllLevels(server, String.format(Locale.ROOT,
+                        "execute as @e[type=minecraft:interaction,tag=%s%s] at @s run particle "
+                                + "minecraft:dust{color:[%.2f,%.2f,%.2f],scale:1.3} ~%.3f ~%.3f ~%.3f 0 0 0 0 1 force",
+                        SOUL_TAG_PREFIX, so.name().toLowerCase(Locale.ROOT),
+                        ((c >> 16) & 255) / 255f, ((c >> 8) & 255) / 255f, (c & 255) / 255f, dx, dy, dz));
+            }
+        }
+    }
+
+    private static Soul soulFromTags(Entity e) {
+        for (String tag : e.getTags()) {
+            if (tag.startsWith(SOUL_TAG_PREFIX)) {
+                String name = tag.substring(SOUL_TAG_PREFIX.length());
+                for (Soul so : Soul.values()) {
+                    if (so.name().equalsIgnoreCase(name)) return so;
+                }
+            }
+        }
+        return null;
+    }
+
+    /** Barevný krystal posedne hráče, který na něj zaútočí nebo na něj klikne pravým tlačítkem. */
+    private static boolean possess(ServerLevel w, Player player, Entity crystal) {
+        Soul found = soulFromTags(crystal);
+        if (found == null || !(player instanceof ServerPlayer sp)) return false;
+        final Soul soul = found;
+
+        MinecraftServer server = w.getServer();
+        Vec3 c = crystal.position().add(0.0, 1.7, 0.0);
+        crystal.discard();
+        CommandSourceStack src = server.createCommandSourceStack().withLevel(w).withPosition(c).withSuppressedOutput();
+        server.getCommands().performPrefixedCommand(src, "kill @e[tag=souls_crystal_visual,distance=..5]");
+
+        roles.put(sp.getUUID(), soul);
+        cooldowns.remove(sp.getUUID());
+        saveRoles();
+
+        w.sendParticles(ParticleTypes.END_ROD, c.x, c.y, c.z, 60, 0.5, 0.5, 0.5, 0.25);
+        long now = server.getTickCount();
+        for (int t = 0; t < 20; t++) {
+            final double frac = (t + 1) / 20.0;
+            tasks.add(new Scheduled(now + t, () -> {
+                Vec3 target = sp.position().add(0.0, 1.0, 0.0);
+                Vec3 pos = c.add(target.subtract(c).scale(frac));
+                w.sendParticles(new DustParticleOptions(soul.rgb, 2.0f), pos.x, pos.y, pos.z, 6, 0.15, 0.15, 0.15, 0.0);
+            }));
+        }
+        tasks.add(new Scheduled(now + 20, () -> {
+            expandingRings(server, w, sp.position().add(0.0, 0.1, 0.0), soul.rgb, 5.0, 10);
+            aura(server, sp, soul.rgb, ParticleTypes.END_ROD, 80);
+        }));
+
+        sp.sendSystemMessage(Component.literal("Posedla tě duše: " + soul.title).withStyle(soul.color));
+        server.getPlayerList().broadcastSystemMessage(Component.literal(
+                sp.getName().getString() + " byl posednut duší: " + soul.title).withStyle(soul.color), false);
+        return true;
     }
 
     /** Šest barevných jiskřiček, které neustále krouží kolem krystalu. */
@@ -565,6 +679,7 @@ public class SoulsMod implements ModInitializer {
 
         if (now % 20 == 0) animateCrystals(server, now / 20);
         if (now % 3 == 0) crystalParticles(server, now);
+        if (now % 4 == 0) soulCrystalParticles(server, now);
 
         if (!tasks.isEmpty()) {
             List<Scheduled> copy = new ArrayList<>(tasks);
