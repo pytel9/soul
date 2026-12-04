@@ -173,14 +173,6 @@ public class SoulsMod implements ModInitializer {
                                     ctx.getSource().sendSuccess(() -> Component.literal(
                                             "Krystal duší byl vytvořen. Rozbij ho útokem."), true);
                                     return 1;
-                                }))
-                        .then(Commands.literal("kristal")
-                                .executes(ctx -> {
-                                    CommandSourceStack src = ctx.getSource().withSuppressedOutput();
-                                    spawnCrystal(src.getServer(), src, null);
-                                    ctx.getSource().sendSuccess(() -> Component.literal(
-                                            "Krystal duší byl vytvořen. Rozbij ho útokem."), true);
-                                    return 1;
                                 })
                                 .then(Commands.argument("color", StringArgumentType.word())
                                         .suggests((ctx, builder) -> SharedSuggestionProvider.suggest(
@@ -498,13 +490,14 @@ public class SoulsMod implements ModInitializer {
         double z = pos.z + Math.cos(yaw) * 3.0;
         double y = pos.y;
 
+        // všechny krystaly vypadají a animují se stejně, liší se jen značkou hitboxu
         String hitboxTag = soul == null ? CRYSTAL_TAG : SOUL_TAG_PREFIX + soul.name().toLowerCase(Locale.ROOT);
-        String visualTags = soul == null ? "\"souls_crystal_visual\",\"souls_inner\"" : "\"souls_crystal_visual\",\"souls_fixed\"";
-        String color = soul == null ? "green" : soul.name().toLowerCase(Locale.ROOT);
+        String visualTags = "\"souls_crystal_visual\",\"souls_inner\"";
+        String color = "green";
 
         Commands cmds = server.getCommands();
         cmds.performPrefixedCommand(src, String.format(Locale.ROOT,
-                "summon minecraft:interaction %.3f %.3f %.3f {width:2.6f,height:3.4f,response:1b,Tags:[\"%s\"]}",
+                "summon minecraft:interaction %.3f %.3f %.3f {width:2.6f,height:3.4f,response:1b,Tags:[\"souls_crystal_any\",\"%s\"]}",
                 x, y, z, hitboxTag));
         cmds.performPrefixedCommand(src, String.format(Locale.ROOT,
                 "summon minecraft:item_display %.3f %.3f %.3f {Tags:[%s],"
@@ -528,29 +521,6 @@ public class SoulsMod implements ModInitializer {
                 "execute as @e[type=minecraft:item_display,tag=souls_inner] run data merge entity @s "
                         + "{start_interpolation:0,interpolation_duration:20,item:%s,transformation:%s}",
                 crystalItem(color), transform(step, CRYSTAL_SCALE, 1f, bob)));
-        // jednobarevné krystaly: jen otáčení a houpání
-        runInAllLevels(server, String.format(Locale.ROOT,
-                "execute as @e[type=minecraft:item_display,tag=souls_fixed] run data merge entity @s "
-                        + "{start_interpolation:0,interpolation_duration:20,transformation:%s}",
-                transform(step, CRYSTAL_SCALE, 1f, bob)));
-    }
-
-    /** Jednobarevné krystaly: dvě jiskřičky jejich barvy krouží kolem nich. */
-    private static void soulCrystalParticles(MinecraftServer server, long now) {
-        for (Soul so : Soul.values()) {
-            int c = so.rgb;
-            for (int k = 0; k < 2; k++) {
-                double a = now * 0.1 + k * Math.PI;
-                double dx = Math.cos(a) * 1.5;
-                double dz = Math.sin(a) * 1.5;
-                double dy = 1.7 + Math.sin(now * 0.08 + k) * 0.8;
-                runInAllLevels(server, String.format(Locale.ROOT,
-                        "execute as @e[type=minecraft:interaction,tag=%s%s] at @s run particle "
-                                + "minecraft:dust{color:[%.2f,%.2f,%.2f],scale:1.3} ~%.3f ~%.3f ~%.3f 0 0 0 0 1 force",
-                        SOUL_TAG_PREFIX, so.name().toLowerCase(Locale.ROOT),
-                        ((c >> 16) & 255) / 255f, ((c >> 8) & 255) / 255f, (c & 255) / 255f, dx, dy, dz));
-            }
-        }
     }
 
     private static Soul soulFromTags(Entity e) {
@@ -612,7 +582,7 @@ public class SoulsMod implements ModInitializer {
             double dy = 1.7 + Math.sin(now * 0.07 + i) * 0.8;
             int c = souls[i].rgb;
             runInAllLevels(server, String.format(Locale.ROOT,
-                    "execute as @e[type=minecraft:interaction,tag=souls_crystal] at @s run particle "
+                    "execute as @e[type=minecraft:interaction,tag=souls_crystal_any] at @s run particle "
                             + "minecraft:dust{color:[%.2f,%.2f,%.2f],scale:1.3} ~%.3f ~%.3f ~%.3f 0 0 0 0 1 force",
                     ((c >> 16) & 255) / 255f, ((c >> 8) & 255) / 255f, (c & 255) / 255f, dx, dy, dz));
         }
@@ -679,7 +649,6 @@ public class SoulsMod implements ModInitializer {
 
         if (now % 20 == 0) animateCrystals(server, now / 20);
         if (now % 3 == 0) crystalParticles(server, now);
-        if (now % 4 == 0) soulCrystalParticles(server, now);
 
         if (!tasks.isEmpty()) {
             List<Scheduled> copy = new ArrayList<>(tasks);
